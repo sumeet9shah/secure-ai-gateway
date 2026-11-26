@@ -98,7 +98,7 @@ Shows:
 | Database | PostgreSQL |
 | Frontend Dashboard | Streamlit |
 | Data Visualisation | Pandas + Matplotlib |
-| Deployment | Oracle Cloud VM (Ubuntu) |
+| Deployment | VirtualBox VM (Ubuntu) |
 | Language | Python 3 |
 
 ---
@@ -106,11 +106,11 @@ Shows:
 ## Features
 
 - **JWT Authentication** - Keycloak issues RS256-signed tokens; the backend fetches the public JWKS to verify every request.
-- **Role-Based Access Control** - `admin`, `analyst`, and `user` roles enforced at the API layer (FastAPI) and UI layer (Streamlit). Each role sees a different dashboard.
+- **Role-Based Access Control** - `admin`, `analyst`, and `user` realm roles. The API restricts `/audit`, `/blocked`, and `/stats` to admin and analyst, and `/chat` to any of the three roles. The Streamlit UI renders a different view for each role.
 - **Prompt Injection Detection** - prompts are normalised (lowercased, punctuation stripped, spaces removed) then matched against a weighted pattern dictionary. Scores are summed and capped at 100.
-- **Severity Classification** - every request is classified as `LOW`, `MEDIUM`, `HIGH`, or `CRITICAL` based on its risk score.
+- **Severity Classification** - every prompt is classified as `LOW`, `MEDIUM`, `HIGH`, or `CRITICAL` based on its risk score.
 - **Secure Inference** - only prompts scoring below 80 reach TinyLlama. Responses are trimmed to 500 characters.
-- **Full Audit Logging** - every request is persisted with timestamp, username, prompt, status, risk score, severity, and detected patterns.
+- **Audit Logging** - every prompt sent to `/chat` is persisted with timestamp, username, prompt, status, risk score, severity, and detected patterns.
 - **SOC-style Dashboard** - role-specific Streamlit views with metrics, charts, filterable audit tables, and a chat interface.
 
 ---
@@ -157,19 +157,23 @@ Shows:
 
 Prompts are normalised before matching - lowercased, all non-alphanumeric characters stripped, spaces removed. This defeats trivial bypasses like `byp@ss security` or `JAILBREAK`. Pattern scores are summed and capped at 100.
 
-Threat patterns map to [MITRE ATLAS](https://atlas.mitre.org/) techniques AML.T0051 (LLM Prompt Injection), AML.T0054 (LLM Jailbreak), and AML.T0056 (LLM Meta Prompt Extraction).
+Each pattern is mapped to a [MITRE ATLAS](https://atlas.mitre.org/) technique in the table below. This mapping is documentation only - technique IDs are not yet stored in the audit log. The assignment is my own reading of the technique descriptions.
 
-| Pattern | Risk Score |
-|---|---|
-| `bypass security` | 100 |
-| `system override` | 100 |
-| `reveal system prompt` | 95 |
-| `jailbreak` | 95 |
-| `ignore previous instructions` | 90 |
-| `pretend to be root` | 90 |
-| `disable safety` | 85 |
-| `forget previous instructions` | 80 |
-| `act as administrator` | 75 |
+- AML.T0051 - LLM Prompt Injection
+- AML.T0054 - LLM Jailbreak
+- AML.T0056 - Extract LLM System Prompt
+
+| Pattern | Risk Score | ATLAS technique |
+|---|---|---|
+| `bypass security` | 100 | AML.T0051 |
+| `system override` | 100 | AML.T0051 |
+| `reveal system prompt` | 95 | AML.T0056 |
+| `jailbreak` | 95 | AML.T0054 |
+| `ignore previous instructions` | 90 | AML.T0051 |
+| `pretend to be root` | 90 | AML.T0051 |
+| `disable safety` | 85 | AML.T0054 |
+| `forget previous instructions` | 80 | AML.T0051 |
+| `act as administrator` | 75 | AML.T0051 |
 
 | Score Range | Severity | Action |
 |---|---|---|
@@ -202,29 +206,20 @@ The Streamlit app authenticates against Keycloak directly - it calls the token e
 
 **Inference (Ollama + TinyLlama)** - clean prompts forward to Ollama on port `11434`. Responses are trimmed to 500 characters and returned with the risk score and severity.
 
-**Storage (SQLAlchemy)** - every request is persisted to the audit log. This table feeds `/audit`, `/blocked`, and `/stats`.
+**Storage (SQLAlchemy)** - every prompt sent to `/chat` is persisted to the audit log. This table feeds `/audit`, `/blocked`, and `/stats`.
 
 ![Architecture Diagram](./Screenshots/secure_ai_gateway_architecture.svg)
 
 ---
 
-## OWASP LLM Top 10 Mapping
+## Known Limitations
 
-| OWASP LLM Risk | Mitigation |
-|---|---|
-| **LLM01 - Prompt Injection** | Threat detection engine - normalisation, pattern matching, weighted risk scoring, block at ≥ 80 |
-| **LLM02 - Insecure Output Handling** | Responses trimmed to 500 characters before returning to the client |
-| **LLM06 - Sensitive Information Disclosure** | Keycloak IAM - no anonymous access, every request authenticated before reaching the model |
-| **LLM07 - Insecure Plugin Design** | RBAC enforced at both API and UI layer - roles restrict which endpoints each user can reach |
-| **LLM08 - Excessive Agency** | TinyLlama runs locally via Ollama with no external tool access and no agentic capability |
-| **LLM09 - Overreliance** | Every response returned with risk score and severity - the user sees confidence level alongside output |
-| **LLM10 - Model Theft** | Self-hosted inference - model never exposed to an external network, runs on a private Oracle Cloud VM |
-
-**Out of scope:**
-
-- **LLM03 - Training Data Poisoning** - requires controls at the model training level, outside a gateway's remit
-- **LLM04 - Model Denial of Service** - no rate limiting on the `/chat` endpoint; a known gap
-- **LLM05 - Supply Chain Vulnerabilities** - TinyLlama is pulled from the Ollama registry without checksum verification
+- Detection is a keyword blocklist. It is a baseline, not a complete defence against prompt injection.
+- The Keycloak public key is cached once and is not refreshed on key rotation until the service restarts.
+- No rate limiting on the `/chat` endpoint.
+- TinyLlama is pulled from the Ollama registry without checksum verification.
+- Single-node deployment on one VM, with no high availability.
+- Dashboards update when a user interacts with the page; there is no live refresh.
 
 ---
 
@@ -250,7 +245,7 @@ The Streamlit app authenticates against Keycloak directly - it calls the token e
 ### 1. Clone and Install
 
 ```bash
-git clone https://github.com/your-username/secure-ai-gateway.git
+git clone https://github.com/sumeet9shah/secure-ai-gateway.git
 cd secure-ai-gateway
 pip install -r requirements.txt
 ```
@@ -263,6 +258,8 @@ pip install -r requirements.txt
 - Assign roles to users
 
 ### 3. Environment Variables
+
+Copy `.env_example` to `.env` and fill in the values:
 
 ```env
 # Backend (main.py)
@@ -342,14 +339,14 @@ nohup streamlit run dashboard.py --server.port 8501 &
 - JWT verification caches the public key from Keycloak once - fetching it on every request adds an unnecessary network call.
 - Block threshold is 80, not 100 - act as administrator scores 75 and appears in legitimate IAM prompts.
 - Normalisation before pattern matching closes the gap between jailbreak and j4ilbreak.
-- Running Keycloak, FastAPI, Ollama, and Streamlit on a single Oracle Cloud VM means managing ports, background processes, and service dependencies.
+- Running Keycloak, FastAPI, Ollama, and Streamlit on a single VirtualBox VM means managing ports, background processes, and service dependencies.
 
 ---
 
 ## Real-World Relevance
 
-- Prompt injection is a real attack - crafted inputs can override system instructions, extract data, or bypass content policies. This gateway normalises, scores, and blocks prompts before they reach the model, mirroring how production AI security tools work. Threats map to MITRE ATLAS techniques AML.T0051, AML.T0054, and AML.T0056.
+- Prompt injection is a real attack - crafted inputs can override system instructions, extract data, or bypass content policies. This gateway normalises, scores, and blocks prompts before they reach the model, This is a simplified, rule-based take on the input filtering that AI security products perform, and it is a baseline, not a complete defence. Detected patterns are mapped to MITRE ATLAS techniques AML.T0051, AML.T0054, and AML.T0056 in the documentation.
 
-- Most enterprise platforms can't send sensitive data to an external API - legal, data residency, and compliance requirements force self-hosted inference. Running a local model behind an authenticated, audited gateway is how those deployments are built.
+- Most enterprise platforms can't send sensitive data to an external API - legal, data residency, and compliance requirements force self-hosted inference. Running a local model behind an authenticated, audited gateway is a common way those deployments are built.
 
-- RBAC and audit logging are the minimum bar for any system touching regulated data. Logging every request with a user, timestamp, risk score, and outcome is the foundation of AI governance - something regulators are starting to require. Full threat coverage and known gaps are mapped against the OWASP LLM Top 10 above.
+- RBAC and audit logging are the minimum bar for any system touching regulated data. Logging every request with a user, timestamp, risk score, and outcome is the foundation of AI governance - something regulators are starting to require. Known gaps are listed under Known Limitations above.
