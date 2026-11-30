@@ -121,9 +121,9 @@ Shows:
 |---|---|---|---|
 | `GET` | `/` | Public | Health check |
 | `POST` | `/chat` | admin, analyst, user | Submit prompt - threat detection, then inference if clean |
-| `GET` | `/audit` | admin, analyst | Full audit log |
-| `GET` | `/blocked` | admin, analyst | Blocked prompts with detected patterns |
-| `GET` | `/stats` | admin, analyst | Aggregated metrics, severity distribution, top users, request timeline |
+| `GET` | `/audit` | admin, analyst | Audit log, newest first (`?limit=500&offset=0`, max 5000) |
+| `GET` | `/blocked` | admin, analyst | Blocked prompts with detected patterns (same paging) |
+| `GET` | `/stats` | admin, analyst | Aggregated metrics, severity distribution, top users, hourly request timeline |
 
 ### Example: Allowed Response
 
@@ -200,7 +200,7 @@ The Streamlit app authenticates against Keycloak directly - it calls the token e
 
 **Frontend (Streamlit)** - three dashboard views rendered from the authenticated user's Keycloak realm role.
 
-**Auth (Keycloak)** - issues a signed JWT (RS256) on login. The token travels as a Bearer header on every API call. The backend caches the public JWKS (`lru_cache`) and verifies the signature on each request.
+**Auth (Keycloak)** - issues a signed JWT (RS256) on login. The token travels as a Bearer header on every API call. The backend caches the public JWKS (PyJWT `PyJWKClient`, 1-hour cache, refetched on an unknown `kid`) and verifies the signature, issuer, audience and expiry on each request. Invalid tokens get `401`; an unreachable Keycloak gets `503`.
 
 **Backend (FastAPI)** - verifies the token, enforces RBAC, then passes the prompt to the threat detection engine: normalised, pattern-matched, scored. Prompts scoring ≥ 80 are blocked and logged. The rest go to inference.
 
@@ -215,7 +215,9 @@ The Streamlit app authenticates against Keycloak directly - it calls the token e
 ## Known Limitations
 
 - Detection is a keyword blocklist. It is a baseline, not a complete defence against prompt injection.
-- The Keycloak public key is cached once and is not refreshed on key rotation until the service restarts.
+- Normalisation keeps ASCII letters and digits only, so homoglyphs (e.g. a Cyrillic `о` in `ignоre`), leetspeak (`j4ilbreak`) and paraphrases are not caught.
+- The dashboard uses Keycloak's Resource Owner Password grant for simplicity; a production front end should use Authorization Code + PKCE.
+- Prompts are stored in full in the audit log.
 - No rate limiting on the `/chat` endpoint.
 - TinyLlama is pulled from the Ollama registry without checksum verification.
 - Single-node deployment on one VM, with no high availability.
@@ -225,9 +227,9 @@ The Streamlit app authenticates against Keycloak directly - it calls the token e
 
 ## Design Decisions
 
-**Why normalise before matching?** Raw string matching is trivially bypassed - `JAILBREAK`, `j4ilbreak`, `jailbreak!` all evade a case-sensitive exact match. Normalisation collapses most surface-level obfuscation before the pattern check runs.
+**Why normalise before matching?** Raw string matching is trivially bypassed - `JAILBREAK`, `jail-break`, `jailbreak!` all evade a case-sensitive exact match. Normalisation collapses most surface-level obfuscation before the pattern check runs.
 
-**Why cache the JWKS?** The public key doesn't change per request. Fetching it from Keycloak on every API call adds latency and a network dependency in the hot path. `lru_cache(maxsize=1)` fetches it once.
+**Why cache the JWKS?** The public key doesn't change per request. Fetching it from Keycloak on every API call adds latency and a network dependency in the hot path. `PyJWKClient` caches it for an hour and refetches once when a token carries an unknown key id, so a key rotation in Keycloak does not need a restart.
 
 **Why block at ≥ 80?** `act as administrator` scores 75 - that phrase appears in legitimate prompts about IAM or system design. The threshold at 80 tolerates ambiguous language while blocking high-confidence attack patterns.
 
@@ -237,7 +239,7 @@ The Streamlit app authenticates against Keycloak directly - it calls the token e
 
 ### Prerequisites
 
-- Python 3.9+
+- Python 3.10+
 - [Keycloak](https://www.keycloak.org/) on port `8080`
 - [Ollama](https://ollama.com/) running locally with TinyLlama pulled (`ollama pull tinyllama`)
 - PostgreSQL
@@ -263,8 +265,9 @@ Copy `.env_example` to `.env` and fill in the values:
 
 ```env
 # Backend (main.py)
-KEYCLOAK_BASE_URL=
-DATABASE_URL=
+KEYCLOAK_BASE_URL=   # realm URL, e.g. http://localhost:8080/realms/secure-ai (must match the token "iss")
+DATABASE_URL=        # e.g. postgresql://user:password@localhost:5432/secure_ai_logs
+# Optional: OLLAMA_URL, OLLAMA_MODEL (default tinyllama), OLLAMA_TIMEOUT (seconds), TOKEN_AUDIENCE (default account)
 
 # Frontend (dashboard.py)
 BASE_URL=
@@ -273,6 +276,8 @@ REALM=
 CLIENT_ID=
 CLIENT_SECRET=
 ```
+
+Never commit `.env` - it is listed in `.gitignore`.
 
 ### 4. Run
 
@@ -287,6 +292,17 @@ Background deployment on Linux:
 nohup uvicorn main:app --host 0.0.0.0 --port 8000 &
 nohup streamlit run dashboard.py --server.port 8501 &
 ```
+
+---
+
+### 5. Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+
+The tests sign tokens with a throwaway RSA key and use SQLite, so Keycloak, PostgreSQL and Ollama are not needed. CI runs ruff and pytest on every push and pull request.
 
 ---
 

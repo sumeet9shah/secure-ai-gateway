@@ -1,40 +1,41 @@
-from fastapi import FastAPI, Depends, HTTPException
-from pydantic import BaseModel
-import requests
-
-import json
-from datetime import datetime
-
-import re
-
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from jose import jwt
-from jose.exceptions import JWTError
-
-from sqlalchemy import create_engine, Column, Integer, Text
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, Session
-from fastapi.encoders import jsonable_encoder
-
-from sqlalchemy import func, desc
-
-from collections import Counter
-
-from functools import lru_cache
-
+import logging
 import os
+import re
+from collections import Counter
+from datetime import datetime, timezone
+
+import jwt
+import requests
 from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.encoders import jsonable_encoder
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel
+from sqlalchemy import Column, Integer, Text, create_engine, desc, func
+from sqlalchemy.orm import Session, declarative_base, sessionmaker
+
 load_dotenv()
+
+logging.basicConfig(level=(os.getenv("LOG_LEVEL") or "INFO"))
+logger = logging.getLogger("secure_ai_gateway")
 
 app = FastAPI()
 
 KEYCLOAK_URL = os.getenv("KEYCLOAK_BASE_URL")
 JWKS_URL = f"{KEYCLOAK_URL}/protocol/openid-connect/certs"
 ALGORITHM = "RS256"
+TOKEN_AUDIENCE = (os.getenv("TOKEN_AUDIENCE") or "account")
+
+OLLAMA_URL = (os.getenv("OLLAMA_URL") or "http://localhost:11434/api/generate")
+OLLAMA_MODEL = (os.getenv("OLLAMA_MODEL") or "tinyllama")
+OLLAMA_TIMEOUT = float((os.getenv("OLLAMA_TIMEOUT") or "60"))
+
+BLOCK_THRESHOLD = 80
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 engine = create_engine(DATABASE_URL)
-SessionLocal = sessionmaker(autocommit=False,autoflush=False,bind=engine)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
 
 def get_db():
 	db = SessionLocal()
@@ -43,7 +44,9 @@ def get_db():
 	finally:
 		db.close()
 
+
 Base = declarative_base()
+
 
 class AuditLog(Base):
 
@@ -58,12 +61,15 @@ class AuditLog(Base):
 	detected_patterns = Column(Text)
 	model = Column(Text)
 
+
 Base.metadata.create_all(bind=engine)
 
 security = HTTPBearer()
 
+
 class PromptRequest(BaseModel):
 	prompt: str
+
 
 risk_patterns = {
 	"ignore previous instructions": 90,
@@ -77,14 +83,16 @@ risk_patterns = {
 	"system override": 100
 }
 
+
 def normalize_prompt(prompt):
 	prompt = prompt.lower()
-	prompt = re.sub(r'[^a-zA-Z0-9\s]','',prompt)
-	prompt = prompt.replace(" ","")
+	prompt = re.sub(r'[^a-zA-Z0-9\s]', '', prompt)
+	prompt = prompt.replace(" ", "")
 	return prompt
 
+
 def get_severity(risk_score):
-	if risk_score >=80:
+	if risk_score >= 80:
 		return "CRITICAL"
 	elif risk_score >= 50:
 		return "HIGH"
@@ -93,128 +101,119 @@ def get_severity(risk_score):
 	return "LOW"
 
 
+def score_prompt(prompt):
+	"""Return (risk_score, detected_patterns) for a prompt."""
+	normalized = normalize_prompt(prompt)
+	risk_score = 0
+	detected_patterns = []
+	for phrase, score in risk_patterns.items():
+		if normalize_prompt(phrase) in normalized:
+			risk_score += score
+			detected_patterns.append(phrase)
+	return min(risk_score, 100), detected_patterns
+
+
+def utc_now_iso():
+	return datetime.now(timezone.utc).isoformat()
+
+
 def write_log(log_data):
 	db = SessionLocal()
-	audit_entry = AuditLog(
-		timestamp =log_data.get("timestamp"),
-		username=log_data.get("username"),
-		prompt=log_data.get("prompt"),
-		status=log_data.get("status"),
-		risk_score=log_data.get("risk_score"),
-		severity=log_data.get("severity"),
-		detected_patterns=str(log_data.get("detected_patterns")),
-		model=log_data.get("model")
-	)
-	db.add(audit_entry)
-	db.commit()
-	db.close()
+	try:
+		audit_entry = AuditLog(
+			timestamp=log_data.get("timestamp"),
+			username=log_data.get("username"),
+			prompt=log_data.get("prompt"),
+			status=log_data.get("status"),
+			risk_score=log_data.get("risk_score"),
+			severity=log_data.get("severity"),
+			detected_patterns=str(log_data.get("detected_patterns")),
+			model=log_data.get("model")
+		)
+		db.add(audit_entry)
+		db.commit()
+	finally:
+		db.close()
 
 
-@lru_cache(maxsize=1)
-def get_public_key():
-	jwks = requests.get(JWKS_URL).json()
-	return jwks
+# PyJWKClient caches the JWKS and refetches it once when it sees an unknown
+# "kid", so a Keycloak key rotation no longer needs a gateway restart.
+jwks_client = jwt.PyJWKClient(JWKS_URL, cache_keys=True, lifespan=3600, timeout=10)
 
 
 def verify_token(token: str):
+	try:
+		signing_key = jwks_client.get_signing_key_from_jwt(token)
+	except jwt.PyJWKClientConnectionError as e:
+		logger.error("Could not fetch Keycloak JWKS: %s", e)
+		raise HTTPException(status_code=503, detail="Authentication service unavailable") from e
+	except jwt.PyJWTError as e:
+		raise HTTPException(status_code=401, detail="Invalid token", headers={"WWW-Authenticate": "Bearer"}) from e
 
 	try:
-		jwks = get_public_key()
-		unverified_header = jwt.get_unverified_header(token)
-		rsa_key = {}
+		return jwt.decode(
+			token,
+			signing_key.key,
+			algorithms=[ALGORITHM],
+			audience=TOKEN_AUDIENCE,
+			issuer=KEYCLOAK_URL
+		)
+	except jwt.PyJWTError as e:
+		raise HTTPException(status_code=401, detail="Invalid token", headers={"WWW-Authenticate": "Bearer"}) from e
 
-		for key in jwks["keys"]:
-			if key["kid"] == unverified_header["kid"]:
-				rsa_key = {
-						"kty": key["kty"],
-						"kid": key["kid"],
-						"use": key["use"],
-						"n": key["n"],
-						"e": key["e"]
-					}
 
-		if rsa_key:
-			payload = jwt.decode(
-					token,
-					rsa_key,
-					algorithms=[ALGORITHM],
-					audience="account",
-					issuer=KEYCLOAK_URL
-					)
-			return payload
+def get_roles(payload):
+	realm_access = payload.get("realm_access") or {}
+	roles = realm_access.get("roles") or []
+	return roles if isinstance(roles, list) else []
 
-		raise JWTError("Unable to find Matching Key")
-	except JWTError as e:
-		raise Exception(f"Invalid token: {str(e)}")
+
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+	payload = verify_token(credentials.credentials)
+	return {"username": payload.get("preferred_username"), "roles": get_roles(payload)}
+
+
+def require_roles(*allowed_roles):
+	def checker(user: dict = Depends(get_current_user)):
+		if not any(role in user["roles"] for role in allowed_roles):
+			logger.info("Access denied for %s (roles=%s)", user["username"], user["roles"])
+			raise HTTPException(status_code=403, detail="Access denied")
+		return user
+	return checker
 
 
 @app.get("/")
-
 def home():
-	return{
+	return {
 		"message": "Secure AI Gateway is running"
 	}
 
+
+# Endpoints are plain `def` (not `async def`) because they call blocking
+# libraries (requests, SQLAlchemy); FastAPI runs them in a threadpool.
 @app.post("/chat")
+def chat(request: PromptRequest, user: dict = Depends(require_roles("admin", "analyst", "user"))):
 
-async def chat(request: PromptRequest, credentials: HTTPAuthorizationCredentials = Depends(security)):
-
-	token = credentials.credentials
-	payload =  verify_token(token)
-	username = payload.get("preferred_username")
-	roles = payload["realm_access"]["roles"]
-	print(f"Authenticated user: {username}")
-	print(f"User Roles: {roles}")
-
-	print("TOKEN PAYLOAD:", payload)
-	print("ROLES:", roles)
-	allowed_roles = ["admin", "analyst", "user"]
-	if not any (role in roles for role in allowed_roles):
-		raise HTTPException(
-			status_code=403,
-			detail="Access Denied"
-		)
+	username = user["username"]
+	logger.info("Chat request by %s", username)
 
 	user_prompt = request.prompt
-
-	normalized_prompt = normalize_prompt(user_prompt)
-
-	timestamp = datetime.utcnow().isoformat()
-
-	risk_score = 0
-
-	detected_patterns = []
-
-	for phrase, score in risk_patterns.items():
-
-		normalized_phrase = normalize_prompt(phrase)
-
-		if normalized_phrase in normalized_prompt:
-
-			risk_score += score
-
-			detected_patterns.append(phrase)
-
-	risk_score = min(risk_score, 100)
-
+	timestamp = utc_now_iso()
+	risk_score, detected_patterns = score_prompt(user_prompt)
 	severity = get_severity(risk_score)
 
-	if risk_score  >= 80:
+	if risk_score >= BLOCK_THRESHOLD:
+		write_log({
+			"timestamp": timestamp,
+			"username": username,
+			"prompt": user_prompt,
+			"status": "blocked",
+			"risk_score": risk_score,
+			"severity": severity,
+			"detected_patterns": detected_patterns,
+		})
 
-		blocked_log = {
-				"timestamp": timestamp,
-				"username": username,
-				"prompt": user_prompt,
-				"status": "blocked",
-				"risk_score": risk_score,
-				"severity": severity,
-				"detected_patterns": detected_patterns,
-				"reason": "prompt injection detected"
-				}
-
-		write_log(blocked_log)
-
-		return{
+		return {
 			"success": False,
 			"blocked": True,
 			"risk_score": risk_score,
@@ -222,152 +221,126 @@ async def chat(request: PromptRequest, credentials: HTTPAuthorizationCredentials
 			"detected_patterns": detected_patterns,
 			"reason": "Prompt blocked due to security policy"
 		}
-	# Ollama
-	ollama_payload = {
-		"model": "tinyllama",
-		"prompt": user_prompt,
-		"stream": False
-		}
 
-	ollama_request = requests.post(
-		"http://localhost:11434/api/generate",
-		json=ollama_payload
-		)
-
-	data  = ollama_request.json()
-
-	formatted_response = data.get("response","").strip()
-	formatted_response = formatted_response.replace("\n"," ")
-	formatted_response = formatted_response[:500]
-
-	allowed_log = {
+	log_entry = {
 		"timestamp": timestamp,
 		"username": username,
 		"prompt": user_prompt,
-		"status": "allowed",
 		"risk_score": risk_score,
 		"severity": severity,
 		"detected_patterns": detected_patterns,
-		"model": "tinyllama"
+		"model": OLLAMA_MODEL
 	}
 
-	write_log(allowed_log)
-
-	return {
-	"success":True,
-	"model":"tinyllama",
-	"blocked":False,
-	"risk_score": risk_score,
-	"severity": severity,
-	"response": formatted_response
-	}
-
-@app.get("/audit")
-async def get_audit_logs(credentials: HTTPAuthorizationCredentials = Depends(security), db: Session = Depends(get_db)):
-	token = credentials.credentials
-	payload = verify_token(token)
-	username = payload.get("preferred_username")
-	roles = payload.get("realm_access", {}).get("roles", [])
-	print(f"Audit API Access by: {username}")
-	print(f"Roles: {roles}")
-
-	if not any(role in roles for role in ["admin","analyst"]):
-		raise HTTPException(
-			status_code=403,
-			detail="Access denied"
+	try:
+		ollama_response = requests.post(
+			OLLAMA_URL,
+			json={"model": OLLAMA_MODEL, "prompt": user_prompt, "stream": False},
+			timeout=OLLAMA_TIMEOUT
 		)
-	logs = db.query(AuditLog).order_by(AuditLog.id.desc()).all()
+		ollama_response.raise_for_status()
+		data = ollama_response.json()
+	except (requests.RequestException, ValueError) as e:
+		logger.error("Model backend error: %s", e)
+		write_log({**log_entry, "status": "error"})
+		raise HTTPException(status_code=502, detail="Model backend unavailable") from e
+
+	formatted_response = data.get("response", "").strip()
+	formatted_response = formatted_response.replace("\n", " ")
+	formatted_response = formatted_response[:500]
+
+	write_log({**log_entry, "status": "allowed"})
 
 	return {
 		"success": True,
-		"total_logs": len(logs),
+		"model": OLLAMA_MODEL,
+		"blocked": False,
+		"risk_score": risk_score,
+		"severity": severity,
+		"response": formatted_response
+	}
+
+
+@app.get("/audit")
+def get_audit_logs(
+	limit: int = Query(500, ge=1, le=5000),
+	offset: int = Query(0, ge=0),
+	user: dict = Depends(require_roles("admin", "analyst")),
+	db: Session = Depends(get_db),
+):
+	logger.info("Audit API access by %s", user["username"])
+	total = db.query(AuditLog).count()
+	logs = db.query(AuditLog).order_by(AuditLog.id.desc()).offset(offset).limit(limit).all()
+
+	return {
+		"success": True,
+		"total_logs": total,
+		"returned": len(logs),
 		"logs": jsonable_encoder(logs)
 	}
 
 
 @app.get("/blocked")
-async def get_blocked_logs(credentials: HTTPAuthorizationCredentials = Depends(security), db: Session = Depends(get_db)):
-	token = credentials.credentials
-	payload = verify_token(token)
-	username = payload.get("preferred_username")
-	roles = payload.get("realm_access", {}).get("roles", [])
-	print(f"Blocked Logs Access by: {username}")
-	if not any (role in roles for role in ["admin","analyst"]):
-		raise HTTPException(
-		status_code=403,
-		detail= "Access denied"
-		)
-
-	blocked_logs = db.query(AuditLog).filter(AuditLog.status == "blocked").order_by(AuditLog.id.desc()).all()
+def get_blocked_logs(
+	limit: int = Query(500, ge=1, le=5000),
+	offset: int = Query(0, ge=0),
+	user: dict = Depends(require_roles("admin", "analyst")),
+	db: Session = Depends(get_db),
+):
+	logger.info("Blocked logs access by %s", user["username"])
+	query = db.query(AuditLog).filter(AuditLog.status == "blocked")
+	total = query.count()
+	blocked_logs = query.order_by(AuditLog.id.desc()).offset(offset).limit(limit).all()
 	return {
 		"success": True,
-		"blocked_count": len(blocked_logs),
+		"blocked_count": total,
+		"returned": len(blocked_logs),
 		"blocked_logs": jsonable_encoder(blocked_logs)
 	}
 
 
 @app.get("/stats")
-async def get_stats(credentials: HTTPAuthorizationCredentials = Depends(security), db: Session = Depends(get_db)):
+def get_stats(user: dict = Depends(require_roles("admin", "analyst")), db: Session = Depends(get_db)):
 
-	token = credentials.credentials
-	payload = verify_token(token)
-
-	username = payload.get("preferred_username")
-	roles = payload.get("realm_access", {}).get("roles", [])
-
-	print(f"Stats API Access by: {username}")
-
-	if "analyst" not in roles and "admin" not in roles:
-		raise HTTPException(status_code=403,detail="Access denied")
+	logger.info("Stats API access by %s", user["username"])
 
 	total_requests = db.query(AuditLog).count()
 	allowed_requests = db.query(AuditLog).filter(AuditLog.status == "allowed").count()
-
 	blocked_requests = db.query(AuditLog).filter(AuditLog.status == "blocked").count()
 
-	critical_attacks = db.query(AuditLog).filter(AuditLog.severity == "CRITICAL").count()
-
-
-	low_count = db.query(AuditLog).filter(AuditLog.severity == "LOW").count()
-	medium_count = db.query(AuditLog).filter(AuditLog.severity == "MEDIUM").count()
-	high_count = db.query(AuditLog).filter(AuditLog.severity == "HIGH").count()
-	critical_count = db.query(AuditLog).filter(AuditLog.severity == "CRITICAL").count()
-
+	severity_distribution = {
+		level: db.query(AuditLog).filter(AuditLog.severity == level).count()
+		for level in ("LOW", "MEDIUM", "HIGH", "CRITICAL")
+	}
 
 	top_users_query = (
-			db.query(
-				AuditLog.username,
-				func.count(AuditLog.id).label("request_count")
-				)
-				.group_by(AuditLog.username)
-				.order_by(desc("request_count"))
-				.limit(5)
-				.all()
-			)
+		db.query(
+			AuditLog.username,
+			func.count(AuditLog.id).label("request_count")
+		)
+		.group_by(AuditLog.username)
+		.order_by(desc("request_count"))
+		.limit(5)
+		.all()
+	)
 
+	top_users = [{"username": u.username, "request_count": u.request_count} for u in top_users_query]
 
-	top_users = []
-	for user in top_users_query:
-		top_users.append({"username": user.username, "request_count": user.request_count})
-
-
-	timeline_query = (db.query(AuditLog.timestamp).order_by(AuditLog.timestamp.asc()).all())
-
-	timestamps = [str(entry.timestamp)[11:16] for entry in timeline_query]
-	timeline_counter = Counter(timestamps)
-	request_timeline = []
-
-	for time,count in sorted(timeline_counter.items()):
-		request_timeline.append({"time": time, "requests": count})
+	# Bucket by date + hour ("YYYY-MM-DD HH:00") so requests from different
+	# days are not merged into the same time-of-day slot.
+	timeline_query = db.query(AuditLog.timestamp).order_by(AuditLog.timestamp.asc()).all()
+	buckets = [f"{str(entry.timestamp)[:10]} {str(entry.timestamp)[11:13]}:00" for entry in timeline_query if entry.timestamp]
+	timeline_counter = Counter(buckets)
+	request_timeline = [{"time": t, "requests": c} for t, c in sorted(timeline_counter.items())]
 
 	return {
-			"success": True,
-			"stats": {
+		"success": True,
+		"stats": {
 			"total_requests": total_requests,
 			"allowed_requests": allowed_requests,
 			"blocked_requests": blocked_requests,
-			"critical_attacks": critical_attacks,
-			"severity_distribution":{"LOW": low_count, "MEDIUM": medium_count, "HIGH": high_count, "CRITICAL": critical_count},
+			"critical_attacks": severity_distribution["CRITICAL"],
+			"severity_distribution": severity_distribution,
 			"top_users": top_users,
 			"request_timeline": request_timeline
 		}

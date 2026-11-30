@@ -37,7 +37,8 @@ if st.session_state["TOKEN"] is None:
 						"username": username,
 						"password": password,
 						"grant_type": "password"
-					}
+					},
+					timeout=15
 			)
 
 		if token_response.status_code == 200:
@@ -58,7 +59,7 @@ else:
 	st.sidebar.write(st.session_state["ROLES"])
 	if "admin" in st.session_state["ROLES"]:
 		st.title("Admin Security Dashboard")
-		stats_response = requests.get(f"{BASE_URL}/stats",headers=HEADERS)
+		stats_response = requests.get(f"{BASE_URL}/stats",headers=HEADERS, timeout=30)
 		if stats_response.status_code == 200:
 			stats_data = stats_response.json()["stats"]
 			col1,col2,col3,col4 = st.columns(4)
@@ -130,13 +131,13 @@ else:
 
 			st.divider()
 			st.subheader("Audit Logs")
-			audit_response = requests.get(f"{BASE_URL}/audit", headers=HEADERS)
+			audit_response = requests.get(f"{BASE_URL}/audit", headers=HEADERS, timeout=30)
 
 			if audit_response.status_code == 200:
 				audit_logs = audit_response.json()["logs"]
 				with st.sidebar.expander("Filters", expanded=True):
 					usernames = list(set(log["username"] for log in audit_logs if log["username"] is not None))
-					selected_user = st.selectbox("Flter by Username", ["All"] + usernames)
+					selected_user = st.selectbox("Filter by Username", ["All"] + usernames)
 					selected_severity = st.selectbox("Filter by Severity", ["All", "LOW", "MEDIUM", "HIGH", "CRITICAL"])
 				filtered_logs = audit_logs
 				if selected_user != "All":
@@ -151,7 +152,7 @@ else:
 			st.divider()
 			st.subheader("Blocked Prompt Attacks")
 
-			blocked_response = requests.get(f"{BASE_URL}/blocked", headers=HEADERS)
+			blocked_response = requests.get(f"{BASE_URL}/blocked", headers=HEADERS, timeout=30)
 
 			if blocked_response.status_code == 200:
 				blocked_logs = blocked_response.json()["blocked_logs"]
@@ -167,7 +168,7 @@ else:
 	elif "analyst" in st.session_state["ROLES"]:
 		st.title("Analyst Security Dashboard")
 		st.subheader("Blocked Prompt Attacks")
-		blocked_response = requests.get(f"{BASE_URL}/blocked",headers=HEADERS)
+		blocked_response = requests.get(f"{BASE_URL}/blocked",headers=HEADERS, timeout=30)
 		if blocked_response.status_code == 200:
 			blocked_logs = blocked_response.json()["blocked_logs"]
 			blocked_df = pd.DataFrame(blocked_logs)
@@ -184,7 +185,8 @@ else:
 						},
 					json={
 						"prompt": user_prompt
-					}
+					},
+					timeout=120
 				)
 			if response.status_code == 200:
 				data = response.json()
@@ -197,7 +199,7 @@ else:
 					st.write(f"Severity: {data['severity']}")
 					st.write(f"Risk Score: {data['risk_score']}")
 			else:
-				st.error(f"Request Failed")
+				st.error(f"Request failed (HTTP {response.status_code})")
 	else:
 		st.error("Access Denied: No valid role assigned")
 
