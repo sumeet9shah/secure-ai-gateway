@@ -134,7 +134,7 @@ The app decodes the token only to read the roles for the page layout. The API ch
 
 ## Design choices
 
-**Why normalise the prompt first?** A plain text match misses `JAILBREAK`, `jail-break` or `byp@ss security`. Removing case, symbols and spaces catches these simple variations.
+**Why normalise the prompt first?** A plain text match misses `JAILBREAK` or `jail-break`. Removing case, symbols and spaces catches these simple variations.
 
 **Why block at 80 and not 100?** `act as administrator` scores 75 on its own because the phrase also shows up in normal questions about IAM. A threshold of 80 lets that phrase through on its own. Every other pattern scores 80 or more, so each of them is blocked even when it appears alone.
 
@@ -143,7 +143,7 @@ The app decodes the token only to read the roles for the page layout. The API ch
 ## Known limitations
 
 * The detection is a keyword list. A reworded attack gets through, so this is a starting point and not a full defence against prompt injection.
-* Only ASCII letters and digits survive normalisation. Lookalike characters (a Cyrillic `о` in `ignоre`), leetspeak (`j4ilbreak`) and paraphrases are not caught.
+* Only ASCII letters and digits survive normalisation. Lookalike characters (a Cyrillic `о` in `ignоre`), symbols used as letters (`byp@ss`), leetspeak (`j4ilbreak`) and paraphrases are not caught.
 * The dashboard uses Keycloak's password grant because it was simple to build. A real front end should use the authorization code flow with PKCE.
 * Prompts are stored in full in the audit log, which matters if users type personal data.
 * There is no rate limit on `/chat`.
