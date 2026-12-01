@@ -63,6 +63,25 @@ Score below 80      →  sent to TinyLlama (Ollama), answer returned, written to
 
 **Audit log.** Every call to `/chat` is stored with the time, username, prompt, outcome, score, severity and matched patterns. If the model is down, the request is still logged with the status `error` and the API answers `502`.
 
+## OWASP Top 10 for LLM Applications
+
+This table compares the gateway with the [OWASP Top 10 for LLM Applications (2025)](https://genai.owasp.org/llm-top-10/). It shows what the code does today, not what a production system would need. **Partly** means the gateway has a control for some of the risk but not all of it.
+
+| Risk | Status | What the gateway does | What is missing |
+|---|---|---|---|
+| LLM01 Prompt Injection | Partly | Scores every prompt against known attack phrases after normalising it, and blocks a score of 80 or more before the model sees it | Reworded attacks, lookalike characters and leetspeak get through (see Known limitations) |
+| LLM02 Sensitive Information Disclosure | Partly | Only `admin` and `analyst` can read the logged prompts and statistics | The model's answers are not checked for sensitive data, and prompts are stored in full |
+| LLM03 Supply Chain | Partly | Python packages are pinned, and Dependabot checks them for known vulnerabilities | The model is downloaded from the Ollama registry without a checksum |
+| LLM04 Data and Model Poisoning | Not in scope | The gateway uses a pretrained model and does no training or fine tuning | |
+| LLM05 Improper Output Handling | Not covered | The answer is cut to 500 characters and returned as a JSON string | The answer's content is not checked or encoded |
+| LLM06 Excessive Agency | Not in scope | The model has no tools, plugins or access to other systems. It can only return text | |
+| LLM07 System Prompt Leakage | Partly | The gateway sets no system prompt of its own, and `reveal system prompt` is a blocked phrase | Other ways of asking for hidden instructions are not caught |
+| LLM08 Vector and Embedding Weaknesses | Not in scope | There is no retrieval or vector database | |
+| LLM09 Misinformation | Not covered | | Answers are not checked for accuracy. TinyLlama is a small model and often gets facts wrong |
+| LLM10 Unbounded Consumption | Partly | Only logged in users can call `/chat`. The model call times out after 60 seconds, and answers are cut to 500 characters | There is no rate limit and no limit on prompt length |
+
+The audit log supports all of these. Every request is recorded with the user, outcome and score, so misuse can be found afterwards even when it was not blocked.
+
 ## Risk patterns
 
 | Pattern | Score | MITRE ATLAS technique |
