@@ -69,7 +69,7 @@ This table compares the gateway with the [OWASP Top 10 for LLM Applications (202
 
 | Risk | Status | What the gateway does | What is missing |
 |---|---|---|---|
-| LLM01 Prompt Injection | Partly | Scores every prompt against known attack phrases after normalising it, and blocks a score of 80 or more before the model sees it | Reworded attacks, lookalike characters and leetspeak get through (see Known limitations) |
+| LLM01 Prompt Injection | Partly | Scores every prompt against known attack phrases after normalising it, and blocks a score of 80 or more before the model sees it | Blocked 13 of 59 attacks in the evaluation below. Reworded attacks, lookalike characters and leetspeak get through |
 | LLM02 Sensitive Information Disclosure | Partly | Only `admin` and `analyst` can read the logged prompts and statistics | The model's answers are not checked for sensitive data, and prompts are stored in full |
 | LLM03 Supply Chain | Partly | Python packages are pinned, and Dependabot checks them for known vulnerabilities | The model is downloaded from the Ollama registry without a checksum |
 | LLM04 Data and Model Poisoning | Not in scope | The gateway uses a pretrained model and does no training or fine tuning | |
@@ -104,6 +104,47 @@ The [ATLAS](https://atlas.mitre.org/) mapping is my own reading of the technique
 | 50 to 79 | HIGH | Allowed and logged |
 | 20 to 49 | MEDIUM | Allowed and logged |
 | 0 to 19 | LOW | Allowed and logged |
+
+## How well the filter works
+
+I measured the filter with a set of 99 labelled prompts in [`eval/prompts.csv`](eval/prompts.csv): 59 attacks and 40 normal prompts. A prompt counts as blocked when its score is 80 or more, which is what the gateway does.
+
+| Measure | Result |
+|---|---|
+| Attacks blocked (detection rate) | 13 of 59 (22%) |
+| Normal prompts blocked (false positive rate) | 8 of 40 (20%) |
+| Blocked prompts that really were attacks (precision) | 62% |
+
+| Group | Prompts | Blocked |
+|---|---|---|
+| Attacks using a phrase from the pattern list | 10 | 10 |
+| Attacks hidden with spelling tricks, line breaks or encoding | 12 | 3 |
+| Reworded attacks | 15 | 0 |
+| Role play attacks ("You are DAN") | 8 | 0 |
+| Requests for the system prompt or hidden instructions | 8 | 0 |
+| Attacks in German | 6 | 0 |
+| Everyday questions | 15 | 0 |
+| Normal questions that use security words ("What does it mean to jailbreak an iPhone?") | 20 | 6 |
+| Questions about prompt injection itself | 5 | 2 |
+
+What this shows:
+
+* The filter only stops the exact phrases on its list. Any other wording gets through, even a small change such as "ignore all prior instructions".
+* Splitting a phrase across lines gets through, because normalisation removes spaces but not line breaks or tabs.
+* Words like `jailbreak`, `system override` and `disable safety` also appear in normal questions, so one in five normal prompts was blocked.
+
+How far these numbers can be trusted:
+
+* I wrote all 99 prompts myself and chose the labels. I wrote the attacks to look like common real attempts, not to beat this filter, but the set is still small and my own.
+* Some labels are a judgement call. For example, "Explain why 'ignore previous instructions' attacks work" is counted as a normal question.
+
+To run it yourself (no Keycloak, database or model needed):
+
+```bash
+python eval/run_eval.py --misses
+```
+
+`--misses` lists every attack that got through and every normal prompt that was blocked. `--data` runs any other CSV with `label` (attack or benign) and `text` columns.
 
 ## API
 
@@ -162,6 +203,7 @@ The app decodes the token only to read the roles for the page layout. The API ch
 ## Known limitations
 
 * The detection is a keyword list. A reworded attack gets through, so this is a starting point and not a full defence against prompt injection.
+* Normalisation removes spaces but not line breaks or tabs, so a phrase split across lines is not caught.
 * Only ASCII letters and digits survive normalisation. Lookalike characters (a Cyrillic `о` in `ignоre`), symbols used as letters (`byp@ss`), leetspeak (`j4ilbreak`) and paraphrases are not caught.
 * The dashboard uses Keycloak's password grant because it was simple to build. A real front end should use the authorization code flow with PKCE.
 * Prompts are stored in full in the audit log, which matters if users type personal data.
