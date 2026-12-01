@@ -84,13 +84,16 @@ leet_map = {
 
 def normalize_prompt(prompt: str) -> str:
 	prompt = prompt.lower()
-	# "i g n o r e" -> "ignore"
-	prompt = re.sub(r'\b([a-z0-9])\s(?=[a-z0-9]\b)', r'\1', prompt)
 	# @ $ ! count as letters only when a letter or digit follows ("j@ilbre@k",
 	# "$ystem"), so punctuation such as "instructions!!" stays punctuation.
 	prompt = re.sub(r'[@$!](?=[a-z0-9])', lambda m: leet_map[m.group()], prompt)
 	prompt = ''.join(leet_map.get(c, c) if c.isdigit() else c for c in prompt)
+	# Any other symbol becomes a space: "i-g-n-o-r-e" -> "i g n o r e".
 	prompt = re.sub(r'[^a-z0-9\s]', ' ', prompt)
+	# Letters spelled out one by one are joined: "i g n o r e" -> "ignore".
+	# This runs before spaces are collapsed, so a wider gap still separates
+	# words ("i g n o r e   p r e v i o u s" -> "ignore previous").
+	prompt = re.sub(r'\b([a-z0-9])\s(?=[a-z0-9]\b)', r'\1', prompt)
 	prompt = re.sub(r'\s+', ' ', prompt).strip()
 	return prompt
 

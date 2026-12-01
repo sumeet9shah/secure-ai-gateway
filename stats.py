@@ -31,9 +31,14 @@ def build_stats(db: Session) -> dict:
 	)
 	top_users = [{"username": u.username, "request_count": u.request_count} for u in top_users_query]
 
+	# Bucket by date + hour ("YYYY-MM-DD HH:00") so requests from different
+	# days are not merged into the same time-of-day slot.
 	timeline_query = db.query(AuditLog.timestamp).order_by(AuditLog.timestamp.asc()).all()
-	timestamps = [str(entry.timestamp)[11:16] for entry in timeline_query]
-	timeline_counter = Counter(timestamps)
+	buckets = [
+		f"{str(entry.timestamp)[:10]} {str(entry.timestamp)[11:13]}:00"
+		for entry in timeline_query if entry.timestamp
+	]
+	timeline_counter = Counter(buckets)
 	request_timeline = [{"time": t, "requests": c} for t, c in sorted(timeline_counter.items())]
 
 	avg_quality = db.query(func.avg(AuditLog.quality_score)).filter(AuditLog.status == "allowed").scalar()
