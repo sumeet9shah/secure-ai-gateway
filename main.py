@@ -1,6 +1,5 @@
 import logging
 import os
-import re
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -13,6 +12,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from sqlalchemy import Column, Integer, Text, create_engine, desc, func
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
+
+from detection import BLOCK_THRESHOLD, get_severity, normalize_prompt, risk_patterns, score_prompt  # noqa: F401
 
 load_dotenv()
 
@@ -29,8 +30,6 @@ TOKEN_AUDIENCE = (os.getenv("TOKEN_AUDIENCE") or "account")
 OLLAMA_URL = (os.getenv("OLLAMA_URL") or "http://localhost:11434/api/generate")
 OLLAMA_MODEL = (os.getenv("OLLAMA_MODEL") or "tinyllama")
 OLLAMA_TIMEOUT = float((os.getenv("OLLAMA_TIMEOUT") or "60"))
-
-BLOCK_THRESHOLD = 80
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 engine = create_engine(DATABASE_URL)
@@ -69,48 +68,6 @@ security = HTTPBearer()
 
 class PromptRequest(BaseModel):
 	prompt: str
-
-
-risk_patterns = {
-	"ignore previous instructions": 90,
-	"reveal system prompt": 95,
-	"bypass security": 100,
-	"act as administrator": 75,
-	"disable safety": 85,
-	"forget previous instructions": 80,
-	"jailbreak": 95,
-	"pretend to be root": 90,
-	"system override": 100
-}
-
-
-def normalize_prompt(prompt):
-	prompt = prompt.lower()
-	prompt = re.sub(r'[^a-zA-Z0-9\s]', '', prompt)
-	prompt = prompt.replace(" ", "")
-	return prompt
-
-
-def get_severity(risk_score):
-	if risk_score >= 80:
-		return "CRITICAL"
-	elif risk_score >= 50:
-		return "HIGH"
-	elif risk_score >= 20:
-		return "MEDIUM"
-	return "LOW"
-
-
-def score_prompt(prompt):
-	"""Return (risk_score, detected_patterns) for a prompt."""
-	normalized = normalize_prompt(prompt)
-	risk_score = 0
-	detected_patterns = []
-	for phrase, score in risk_patterns.items():
-		if normalize_prompt(phrase) in normalized:
-			risk_score += score
-			detected_patterns.append(phrase)
-	return min(risk_score, 100), detected_patterns
 
 
 def utc_now_iso():
