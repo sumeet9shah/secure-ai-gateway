@@ -1,6 +1,6 @@
 # Backend (main.py)
 fastapi==0.165.0
-uvicorn==0.55.0
+uvicorn==0.56.0
 pydantic==2.14.4
 SQLAlchemy==2.1.9
 psycopg2-binary==2.9.13
